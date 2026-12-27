@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -23,8 +24,17 @@ namespace Jellyfin.Plugin.YouTubeAudio.Services;
 /// </content>
 public sealed partial class DownloadService
 {
+    // Makes yt-dlp pass over a live stream, which would hold the queue until it ends, if it ever does.
+    private const string NotLiveFilter = "!is_live";
+
+    // yt-dlp's exit code when a --break-match-filters filter passed over a video. It prints nothing about it while --print is used.
+    private const int FilteredExitCode = 101;
+
     // yt-dlp prints this with the final path once a video is downloaded, merged and moved into place.
     private const string OutputFileMarker = "outfile: ";
+
+    // How yt-dlp's warning about a subtitle it could not download starts.
+    private const string SubtitleWarning = "Unable to download video subtitles";
 
     /// <summary>What replaces the extension in the file name of a cached video's poster.</summary>
     internal const string PosterExtension = ".poster.jpeg";
@@ -64,13 +74,13 @@ public sealed partial class DownloadService
             throw UserMessages.Argument(TranslationKeys.ErrorNotYouTubeUrl);
         }
 
-        var isSingle = IsSingleVideoUrl(normalizedUrl);
-        if (!isSingle || normalizedUrl.Contains("list=", StringComparison.OrdinalIgnoreCase))
+        // A link to one video is that video, even when it also names the playlist it was opened from.
+        if (!IsSingleVideoUrl(normalizedUrl))
         {
             var playlist = await ReadPlaylistAsync(normalizedUrl, maxPlaylistItems, cancellationToken).ConfigureAwait(false);
             if (playlist is { Videos.Count: > 0 })
             {
-                if (maxPlaylistItems > 0 && playlist.Videos.Count > maxPlaylistItems)
+                if (maxPlaylistItems > 0 && playlist.Listed > maxPlaylistItems)
                 {
                     throw UserMessages.Mark(
                         new PlaylistTooLargeException(StolonTranslations.Format(TranslationKeys.ErrorPlaylistTooLarge, null, maxPlaylistItems)),
@@ -81,10 +91,7 @@ public sealed partial class DownloadService
                 return QueueListedVideos(playlist.Videos, playlist.Title, options);
             }
 
-            if (!isSingle)
-            {
-                throw UserMessages.Argument(TranslationKeys.ErrorPlaylistUnavailable);
-            }
+            throw UserMessages.Argument(TranslationKeys.ErrorPlaylistUnavailable);
         }
 
         // The name decides whether the video is a duplicate, so YouTube is asked for it now. Without an answer the
@@ -146,11 +153,13 @@ public sealed partial class DownloadService
     {
         lock (_videoQueueLock)
         {
-            var taken = GetTakenVideoNames();
+            var taken = GetQueuedVideoNames();
+            var folders = GetLibraryFolders();
             var result = new QueueResult();
             foreach (var item in items)
             {
-                if (item.Title != null && !taken.Add(VideoName.Get(item.Title, item.Video?.VideoId)))
+                var name = item.Title == null ? null : VideoName.Get(item.Title, item.Video?.VideoId);
+                if (name != null && (IsInLibrary(folders, name) || !taken.Add(name)))
                 {
                     result.Duplicates++;
                     continue;
@@ -165,29 +174,50 @@ public sealed partial class DownloadService
         }
     }
 
-    // The names a new video may not have.
-    private HashSet<string> GetTakenVideoNames()
-    {
-        var names = _dbProvider.Database.GetAllItems()
+    // The names of the videos already in the queue, which a new one may not have.
+    private HashSet<string> GetQueuedVideoNames()
+        => _dbProvider.Database.GetAllItems()
             .Where(item => item is { Kind: MediaKind.Video, Title: not null } && item.Status is QueueStatus.Queued or QueueStatus.Downloading or QueueStatus.Downloaded)
             .Select(item => VideoName.Get(item.Title, item.Video?.VideoId))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    // The video library's folders. Empty while replacing duplicates is on, since a name in the library is then free.
+    private HashSet<string> GetLibraryFolders()
+    {
         var library = Config.VideoLibraryPath;
         if (Config.ReplaceDuplicateVideos || string.IsNullOrWhiteSpace(library) || !Directory.Exists(library))
         {
-            return names;
+            return [];
         }
 
         try
         {
-            names.UnionWith(Directory.EnumerateDirectories(library).Select(Path.GetFileName).OfType<string>());
+            return Directory.EnumerateDirectories(library).Select(Path.GetFileName).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _logger.LogWarning(ex, "Could not list the video library to look for duplicates, so importing checks them");
+            return [];
+        }
+    }
+
+    // Whether the library has a video of that name. Its folder alone is no proof, as an import that broke off leaves one.
+    [SuppressMessage("Security", "CA3003:Review code for file path injection vulnerabilities", Justification = "The name is one of the library's own folders.")]
+    private static bool IsInLibrary(HashSet<string> folders, string name)
+    {
+        if (!folders.TryGetValue(name, out var folder))
+        {
+            return false;
         }
 
-        return names;
+        try
+        {
+            return VideoDestination.HoldsVideo(Path.Combine(Config.VideoLibraryPath, folder), folder);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
     }
 
     // Refuses a download of a kind that is off in Settings.
@@ -251,7 +281,13 @@ public sealed partial class DownloadService
     {
         var options = maxItems > 0 ? new OptionSet { PlaylistItems = string.Create(CultureInfo.InvariantCulture, $"1:{maxItems + 1}") } : null;
         var data = await FetchDataAsync(url, options, cancellationToken).ConfigureAwait(false);
-        return data?.Entries == null ? null : new PlaylistListing(data.Title, Flatten(data.Entries).Select(ToListedVideo).OfType<ListedVideo>().ToList());
+        if (data?.Entries == null)
+        {
+            return null;
+        }
+
+        var entries = Flatten(data.Entries).ToList();
+        return new PlaylistListing(data.Title, entries.Select(ToListedVideo).OfType<ListedVideo>().ToList(), entries.Count);
     }
 
     // Reads the title of one video, or returns null when YouTube does not give it.
@@ -266,26 +302,10 @@ public sealed partial class DownloadService
             await EnsureYtDlpAsync(cancellationToken).ConfigureAwait(false);
             var toolOptions = await CreateToolOptionsAsync(cancellationToken).ConfigureAwait(false);
             var ytdl = CreateYoutubeDL();
-            var fetch = ytdl.GetDefaultDownloadOptions();
-            fetch.DumpSingleJson = true;
-            fetch.FlatPlaylist = true;
-            fetch = fetch.OverrideOptions(toolOptions);
-            if (options != null)
+            var result = await ReadDataAsync(ytdl, url, options == null ? toolOptions : toolOptions.OverrideOptions(options), cancellationToken).ConfigureAwait(false);
+            if (result.Data != null)
             {
-                fetch = fetch.OverrideOptions(options);
-            }
-
-            // YoutubeDLSharp's own fetch parses on a background thread, where one line that is not JSON ends Jellyfin.
-            string? json = null;
-            var result = await YtDlpRunner.RunAsync(
-                ytdl.YoutubeDLPath,
-                fetch + " -- \"" + url + "\"",
-                _logger,
-                cancellationToken,
-                line => json = line.StartsWith('{') ? line : json).ConfigureAwait(false);
-            if (result.Success && json != null)
-            {
-                return JsonConvert.DeserializeObject<VideoData>(json);
+                return result.Data;
             }
 
             _logger.LogWarning("Could not read {Url}: {Errors}", FormatUtilities.SanitizeForLog(url), FormatUtilities.SanitizeForLog(string.Join("; ", result.ErrorOutput)));
@@ -298,6 +318,49 @@ public sealed partial class DownloadService
         }
     }
 
+    // Reads what a link or a search holds as YoutubeDLSharp's own fetch does. That one parses on a background thread,
+    // where one line that is not JSON ends Jellyfin.
+    private async Task<YtDlpData> ReadDataAsync(ManagedYoutubeDL ytdl, string url, OptionSet overrides, CancellationToken cancellationToken)
+    {
+        var options = ytdl.GetDefaultDownloadOptions();
+        options.DumpSingleJson = true;
+        options.FlatPlaylist = true;
+        options = options.OverrideOptions(overrides);
+
+        string? json = null;
+        var run = await YtDlpRunner.RunAsync(
+            ytdl.YoutubeDLPath,
+            options + " -- \"" + url + "\"",
+            _logger,
+            cancellationToken,
+            line => json = line.StartsWith('{') ? line : json).ConfigureAwait(false);
+        if (!run.Success || json == null)
+        {
+            return new YtDlpData(false, null, run.ErrorOutput);
+        }
+
+        try
+        {
+            return new YtDlpData(true, JsonConvert.DeserializeObject<VideoData>(json), run.ErrorOutput);
+        }
+        catch (JsonException ex)
+        {
+            return new YtDlpData(false, null, [.. run.ErrorOutput, ex.Message]);
+        }
+    }
+
+    // Downloads one link.
+    private Task<YtDlpRunResult> RunDownloadAsync(ManagedYoutubeDL ytdl, OptionSet options, string url, CancellationToken cancellationToken, Action<string>? onOutput = null)
+        => YtDlpRunner.RunAsync(ytdl.YoutubeDLPath, options + " -- \"" + url + "\"", _logger, cancellationToken, onOutput);
+
+    // Marks an item that is still live as failed, so it can be downloaded once the stream has ended.
+    private void FailLiveStream(QueueItem item)
+    {
+        DeleteCachedFiles(item);
+        _dbProvider.Database.UpdateStatus(item.Id, QueueStatus.Error, StolonTranslations.Get(TranslationKeys.ErrorLiveStream));
+        _logger.LogDebug("Passed over {Url}, which is a live stream", FormatUtilities.SanitizeForLog(item.Url));
+    }
+
     // A channel lists its tabs (Videos, Shorts, Live) as playlists of their own.
     private static IEnumerable<VideoData> Flatten(IEnumerable<VideoData>? entries)
         => (entries ?? []).Where(entry => entry != null).SelectMany(entry => entry.Entries == null ? [entry] : Flatten(entry.Entries));
@@ -306,7 +369,7 @@ public sealed partial class DownloadService
     // deleted video is listed with a title in brackets and nothing else.
     private static ListedVideo? ToListedVideo(VideoData entry)
     {
-        if (!IsValidVideoId(entry.ID) || entry.LiveStatus == LiveStatus.IsUpcoming || entry.Title is "[Private video]" or "[Deleted video]")
+        if (!IsValidVideoId(entry.ID) || entry.LiveStatus is LiveStatus.IsUpcoming or LiveStatus.IsLive || entry.Title is "[Private video]" or "[Deleted video]")
         {
             return null;
         }
@@ -336,6 +399,7 @@ public sealed partial class DownloadService
         // A queue item is one video, whatever else its link names.
         options.NoPlaylist = true;
         options.PlaylistItems = "1";
+        options.BreakMatchFilters = NotLiveFilter;
         options.Output = Path.ChangeExtension(outputPath, ".%(ext)s");
         options = options.OverrideOptions(toolOptions);
 
@@ -345,10 +409,10 @@ public sealed partial class DownloadService
             // complete download, so the finished file decides, not the exit code.
             var finished = false;
             var result = await RunWithRetriesAsync(
-                () => YtDlpRunner.RunAsync(
-                    ytdl.YoutubeDLPath,
-                    options + " -- \"" + url + "\"",
-                    _logger,
+                () => RunDownloadAsync(
+                    ytdl,
+                    options,
+                    url,
                     cancellationToken,
                     line =>
                     {
@@ -363,7 +427,14 @@ public sealed partial class DownloadService
                 "download " + url,
                 cancellationToken).ConfigureAwait(false);
 
-            var errors = string.Join("; ", result.ErrorOutput.Where(line => line.StartsWith("ERROR", StringComparison.Ordinal)));
+            if (result.ExitCode == FilteredExitCode)
+            {
+                FailLiveStream(item);
+                return;
+            }
+
+            // A refused subtitle is only a warning to yt-dlp, which then reports success.
+            var errors = string.Join("; ", result.ErrorOutput.Where(line => (!result.Success && line.StartsWith("ERROR", StringComparison.Ordinal)) || line.Contains(SubtitleWarning, StringComparison.Ordinal)));
             if (!finished || !File.Exists(outputPath))
             {
                 DeleteCachedFiles(item);
@@ -379,7 +450,7 @@ public sealed partial class DownloadService
             }
 
             File.Delete(infoJsonPath);
-            item.MatchNote = result.Success || errors.Length == 0 ? null : "The video is complete, but something extra could not be added. " + errors;
+            item.MatchNote = errors.Length == 0 ? null : "The video is complete, but something extra could not be added. " + errors;
             if (Config.SaveVideoPoster)
             {
                 await SavePosterAsync(outputPath, video.Duration, cancellationToken).ConfigureAwait(false);

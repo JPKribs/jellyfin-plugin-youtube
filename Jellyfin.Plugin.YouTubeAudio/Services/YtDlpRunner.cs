@@ -2,19 +2,33 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using YoutubeDLSharp.Metadata;
 
 namespace Jellyfin.Plugin.YouTubeAudio.Services;
 
 /// <summary>
 /// What a yt-dlp run returned.
 /// </summary>
-/// <param name="Success">Whether yt-dlp exited with code 0.</param>
+/// <param name="ExitCode">The code yt-dlp exited with.</param>
 /// <param name="ErrorOutput">The lines yt-dlp wrote to stderr.</param>
-internal sealed record YtDlpRunResult(bool Success, string[] ErrorOutput);
+internal sealed record YtDlpRunResult(int ExitCode, string[] ErrorOutput)
+{
+    /// <summary>Gets a value indicating whether yt-dlp exited with code 0.</summary>
+    internal bool Success => ExitCode == 0;
+}
+
+/// <summary>
+/// What yt-dlp said a link or a search holds.
+/// </summary>
+/// <param name="Success">Whether it could be read.</param>
+/// <param name="Data">What it holds, or null when it could not be read.</param>
+/// <param name="ErrorOutput">The lines yt-dlp wrote to stderr.</param>
+internal sealed record YtDlpData(bool Success, VideoData? Data, string[] ErrorOutput);
 
 /// <summary>
 /// Runs yt-dlp for downloads in a process the plugin owns, so cancelling can stop it. YoutubeDLSharp
@@ -41,6 +55,7 @@ internal static class YtDlpRunner
     /// <param name="onOutput">Gets each line yt-dlp writes to stdout, or null to ignore them.</param>
     /// <returns>Whether yt-dlp succeeded, and its error output.</returns>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    [SuppressMessage("Security", "CA3006:Review code for process command injection vulnerabilities", Justification = "No shell is involved, links are normalized before they get here, and searches have their quotes removed.")]
     internal static async Task<YtDlpRunResult> RunAsync(string executable, string arguments, ILogger logger, CancellationToken cancellationToken, Action<string>? onOutput = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -110,7 +125,7 @@ internal static class YtDlpRunner
 
         lock (errors)
         {
-            return new YtDlpRunResult(process.ExitCode == 0, errors.ToArray());
+            return new YtDlpRunResult(process.ExitCode, errors.ToArray());
         }
     }
 

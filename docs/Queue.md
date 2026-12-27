@@ -10,8 +10,10 @@ The queue lists every song and video that is not yet imported. Each one is a car
 * The **Audio** and **Video** pills show only one kind.
 * A video shows how much of it has downloaded beside **Downloading**.
 * **Search queue** finds songs and videos by title, artist or link.
-* Select songs and videos with their checkboxes, or with **Select all**, then click **Download** to download them or **Delete** to remove them. A failed one downloads again when you select it and click **Download**.
+* Select songs and videos with their checkboxes, or with **Select all**, then click **Download** to download them or **Delete** to remove them. A failed one downloads again when you select it and click **Download**. Deleting one that is downloading stops it, and the next one starts.
 * The refresh icon at the end of the bar with **Select all** reads the queue again. The queue also refreshes every few seconds while something downloads.
+* A live stream fails until it has ended, so it does not hold up the queue.
+* A song or video whose kind is off in [Settings](Settings.md) stays queued and does not download.
 * A failed song shows its reason in red on its card. A song worth checking shows a **Check match** badge and a note, and a song that replaces a library single says "Replaces the single in the library when imported."
 
 A download waits in [Import](Import.md), or goes straight to its library when **Import automatically** is on in [Settings](Settings.md).

@@ -227,6 +227,10 @@ public class YouTubeAudioController : ControllerBase
             _downloadService.DeleteCachedFile(id);
             return Ok(new { Success = true });
         }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(UserMessages.ErrorBody(ex, Request));
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error in DeleteQueueItem endpoint");
@@ -284,6 +288,10 @@ public class YouTubeAudioController : ControllerBase
         {
             _downloadService.StartProcessing(request.Ids);
             return Ok(new { Success = true });
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(UserMessages.ErrorBody(ex, Request));
         }
         catch (Exception ex)
         {
@@ -554,6 +562,10 @@ public class YouTubeAudioController : ControllerBase
         {
             _downloadService.DeleteCachedFile(id);
             return Ok(new { Success = true });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(UserMessages.ErrorBody(ex, Request));
         }
         catch (Exception ex)
         {

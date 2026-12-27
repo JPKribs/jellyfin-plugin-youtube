@@ -38,6 +38,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         // Removes leftover cache files once at startup
         serviceCollection.AddHostedService<CacheCleanupService>();
 
+        // Removes the versions installed under the plugin's old name once at startup
+        serviceCollection.AddHostedService<OldVersionCleanupService>();
+
         // Playlist export formats. Add a source here to support another service's exports.
         serviceCollection.AddSingleton<IPlaylistSource, AppleMusicPlaylistSource>();
         serviceCollection.AddSingleton<IPlaylistSource, AppleMusicLibrarySource>();

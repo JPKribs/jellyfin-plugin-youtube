@@ -11,7 +11,7 @@ namespace Jellyfin.Plugin.YouTubeAudio.Services.Videos;
 /// <param name="Folder">The full path of the video's folder.</param>
 /// <param name="Name">The name the folder and its files share.</param>
 /// <param name="Extension">The video's extension, with its dot.</param>
-/// <param name="IsDuplicate">Whether the library already has something in that folder.</param>
+/// <param name="IsDuplicate">Whether the library already has a video in that folder.</param>
 internal sealed record VideoDestination(string Folder, string Name, string Extension, bool IsDuplicate)
 {
     /// <summary>Gets the full path of the video.</summary>
@@ -33,8 +33,26 @@ internal sealed record VideoDestination(string Folder, string Name, string Exten
             : Directory.EnumerateDirectories(root).FirstOrDefault(folder => string.Equals(Path.GetFileName(folder), name, StringComparison.OrdinalIgnoreCase));
         return existing == null
             ? new VideoDestination(Path.Combine(root, name), name, extension, false)
-            : new VideoDestination(existing, GetSpelling(root, existing), extension, Directory.EnumerateFileSystemEntries(existing).Any());
+            : new VideoDestination(existing, GetSpelling(root, existing), extension, HoldsVideo(existing, Path.GetFileName(existing)));
     }
+
+    /// <summary>
+    /// Says whether a folder of the library is taken. Hidden files, and the details, poster and subtitles of a video that
+    /// is not there, do not count: an import that broke off leaves those. Anything else does, since it is not the plugin's.
+    /// </summary>
+    /// <param name="folder">The folder.</param>
+    /// <param name="name">The name of the video it is for.</param>
+    /// <returns>Whether something in it may not be mixed with a new video.</returns>
+    [SuppressMessage("Security", "CA3003:Review code for file path injection vulnerabilities", Justification = "Names are cleaned to a single safe path component.")]
+    internal static bool HoldsVideo(string folder, string name)
+        => Directory.EnumerateFileSystemEntries(folder).Any(path =>
+        {
+            var file = Path.GetFileName(path);
+            return !file.StartsWith('.')
+                && !file.Equals(name + ".nfo", StringComparison.OrdinalIgnoreCase)
+                && !file.Equals(name + VideoImportService.PosterSuffix, StringComparison.OrdinalIgnoreCase)
+                && !(file.StartsWith(name + ".", StringComparison.OrdinalIgnoreCase) && file.EndsWith(".srt", StringComparison.OrdinalIgnoreCase));
+        });
 
     /// <summary>Gets the full path of a file that belongs to the video, such as its .nfo.</summary>
     /// <param name="suffix">What follows the name, such as <c>.nfo</c>.</param>

@@ -696,18 +696,24 @@ export default function (view) {
     }
 
     // showCounts
-    // Puts how many songs and videos wait on the pills, and opens the videos the first time when only they wait.
+    // Puts how many songs and videos wait on the pills, and opens the videos the first time when only they wait. Without a choice left, it shows the kind that is.
     function showCounts() {
         if (!_kind || _videoCount === null) return;
         _kind.setCounts(_downloads.length, _videoCount);
         // With one kind off and nothing of it waiting, there is nothing to choose.
-        Shared.getEl('importKind').hidden = !!_coverSettings && ((_coverSettings.VideoEnabled !== true && !_videoCount) || (_coverSettings.AudioEnabled === false && !_downloads.length));
-        if (_kindChosen) return;
+        var usable = {
+            Audio: !_coverSettings || _coverSettings.AudioEnabled !== false || _downloads.length > 0,
+            Video: !_coverSettings || _coverSettings.VideoEnabled === true || _videoCount > 0
+        };
+        Shared.getEl('importKind').hidden = !usable.Audio || !usable.Video;
+        var kind = _kind.get();
+        if (!_kindChosen && !_downloads.length && _videoCount) kind = 'Video';
         _kindChosen = true;
-        if (!_downloads.length && _videoCount) {
-            _kind.set('Video');
-            showKind('Video');
-        }
+        var other = kind === 'Video' ? 'Audio' : 'Video';
+        if (!usable[kind] && usable[other]) kind = other;
+        if (kind === _kind.get()) return;
+        _kind.set(kind);
+        showKind(kind);
     }
 
     // pausePlayers
