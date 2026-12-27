@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   call:
-    uses: jellyfin/jellyfin-meta-plugins/.github/workflows/command-dispatch.yaml@bc9fc1361fe02e1702627da25391e341820ee42e # master
+    uses: jellyfin/jellyfin-meta-plugins/.github/workflows/command-dispatch.yaml@4d89f036dcab06d3436423c920e43429f8dd0bef # master
     secrets:
       # Dispatching repository_dispatch events needs a real PAT: events created with the workflow's
       # own GITHUB_TOKEN never trigger other workflows, and a placeholder value silently breaks
