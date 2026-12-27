@@ -58,7 +58,9 @@ Each video gets a folder with its name, directly in the video library. The folde
 
 The poster is a frame of the video, cropped to 16:9. The video is moved into the library, never copied, so it does not take up space twice.
 
-A video whose name the library already has shows **In library**. Importing it replaces the one in the library when **Replace duplicate videos** is on in [Settings](Settings.md#video-import), and otherwise leaves it in the list. Two videos with the same name in one import never replace each other.
+A video whose name the library already has shows **In library**. Importing it replaces the one in the library when **Replace duplicate videos** is on in [Settings](Settings.md#video-import), and otherwise leaves it in the list. Two videos with the same name in one import never replace each other. A video cannot be changed or deleted while it is being imported.
+
+When the library folder is not there, such as on a drive that is not connected, nothing is imported and the downloads stay here. The same goes for songs.
 
 ## Import automatically
 

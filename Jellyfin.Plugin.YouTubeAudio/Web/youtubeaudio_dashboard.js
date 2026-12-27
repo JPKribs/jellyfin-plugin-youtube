@@ -76,14 +76,17 @@ export function importCard(t, downloads) {
 // Inputs
 // t [object]: The translations handle.
 // watches [object[]]: The watched playlists, or null when they could not be read.
+// config [object]: The plugin's configuration, or null when it could not be read.
 //
 // Output
 // [object]: The status card's options.
-export function watchCard(t, watches) {
+export function watchCard(t, watches, config) {
     var card = { icon: 'playlist_play', title: t.tr('LabelWatchedPlaylists'), tool: 'watch' };
     if (!watches) return failedCard(t, card);
-    var off = watches.filter(function (w) { return !w.Enabled; }).length;
-    var failed = watches.filter(function (w) { return w.Enabled && w.Error; }).length;
+    // A playlist whose kind is off in Settings is not checked, whatever its own switch says.
+    function isOn(w) { return w.Enabled && (!config || (w.Kind === 'Video' ? config.VideoEnabled === true : config.AudioEnabled !== false)); }
+    var off = watches.filter(function (w) { return !isOn(w); }).length;
+    var failed = watches.filter(function (w) { return isOn(w) && w.Error; }).length;
     var on = watches.length - off - failed;
     return Object.assign(card, {
         value: watches.length,
@@ -248,7 +251,7 @@ export default function (view) {
             var cards = [
                 queueCard(t, queue),
                 importCard(t, downloads && videos ? downloads.concat(videos) : null),
-                watchCard(t, results[7]),
+                watchCard(t, results[7], results[2]),
                 results[2] && results[2].AudioEnabled === false ? null : libraryCard(t, results[2], results[3]),
                 results[2] && results[2].VideoEnabled !== true ? null : videoLibraryCard(t, results[2], results[6]),
                 usersCard(t, results[2], results[4])

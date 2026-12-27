@@ -147,7 +147,7 @@ public sealed class QueueProcessingTests : IDisposable
             // What YoutubeDLSharp's own RunAudioDownload passes for the same download.
             File.Delete(argsFile);
             var reference = new YoutubeDL { YoutubeDLPath = ytdlp, FFmpegPath = ffmpeg, OutputFolder = fx.CacheDir };
-            var overrides = new OptionSet { WriteInfoJson = true, EmbedThumbnail = false, NoPlaylist = true, Output = output };
+            var overrides = new OptionSet { WriteInfoJson = true, EmbedThumbnail = false, NoPlaylist = true, BreakMatchFilters = "!is_live", Output = output };
             overrides.AddCustomOption("--js-runtimes", "deno:" + _fakeDeno);
             await reference.RunAudioDownload("https://www.youtube.com/watch?v=abc", AudioConversionFormat.Opus, overrideOptions: overrides);
             var expected = await File.ReadAllLinesAsync(argsFile);

@@ -15,7 +15,7 @@ Download what is added to a YouTube playlist, without queueing it yourself.
 
 ## The list
 
-Each watched playlist shows whether it is **On**, **Off**, or has an **Error**, when it was last checked, and how many new songs or videos that check queued.
+Each watched playlist shows whether it is **On**, **Off**, or has an **Error**. One whose kind is off in [Settings](Settings.md) shows **Off** and says why. The card also shows when it was last checked, and how many new songs or videos that check queued.
 
 | Button | What it does |
 | :--- | :--- |
@@ -30,6 +30,6 @@ What is added while a playlist is off downloads at the first check after it is o
 
 The **Check watched YouTube playlists** scheduled task checks every playlist that is on, once a day. Change its schedule in **Dashboard > Scheduled Tasks**, under **Library**.
 
-New songs and videos download at once. They wait in [Import](Import.md) unless **Import automatically** is on for their kind in [Settings](Settings.md). A video whose name is taken is left out, as [Duplicate videos](Download.md#duplicate-videos) explains, and is not tried again.
+New songs and videos download at once. They wait in [Import](Import.md) unless **Import automatically** is on for their kind in [Settings](Settings.md). A live stream or premiere downloads at the first check after it has ended. A video whose name is taken is left out, as [Duplicate videos](Download.md#duplicate-videos) explains, and is not tried again.
 
 Next: [Dashboard](Dashboard.md).

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -84,6 +85,12 @@ public sealed partial class DownloadService : IDisposable
     private CancellationTokenSource _queueCts = new();
     private int _activeRuns;
 
+    /// <summary>Stops the download of one item, by its ID, for as long as it runs.</summary>
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _running = new(StringComparer.Ordinal);
+
+    /// <summary>The IDs of the videos being moved into the library. Also the lock that keeps them from being changed meanwhile.</summary>
+    private readonly HashSet<string> _importing = new(StringComparer.Ordinal);
+
     /// <summary>
     /// Initializes a new instance of the <see cref="DownloadService"/> class.
     /// </summary>
@@ -152,7 +159,7 @@ public sealed partial class DownloadService : IDisposable
         var now = UtcTime.Format(DateTime.UtcNow);
 
         // Check if this is a playlist URL
-        if (url.Contains("list=", StringComparison.OrdinalIgnoreCase))
+        if (!IsSingleVideoUrl(url) && url.Contains("list=", StringComparison.OrdinalIgnoreCase))
         {
             try
             {
@@ -166,7 +173,7 @@ public sealed partial class DownloadService : IDisposable
                     fetchOptions = new OptionSet { PlaylistItems = string.Create(CultureInfo.InvariantCulture, $"1:{maxPlaylistItems + 1}") }.OverrideOptions(fetchOptions);
                 }
 
-                var fetchResult = await ytdl.RunVideoDataFetch(url, cancellationToken, overrideOptions: fetchOptions).ConfigureAwait(false);
+                var fetchResult = await ReadDataAsync(ytdl, url, fetchOptions, cancellationToken).ConfigureAwait(false);
 
                 if (fetchResult.Success && fetchResult.Data?.Entries != null)
                 {
@@ -302,7 +309,12 @@ public sealed partial class DownloadService : IDisposable
             foreach (var id in ids)
             {
                 var item = db.GetItemById(id);
-                if (item?.Status == QueueStatus.Error)
+                if (item == null || !IsEnabled(item.Kind))
+                {
+                    continue;
+                }
+
+                if (item.Status == QueueStatus.Error)
                 {
                     // Selecting a failed item and starting it again is how it is retried.
                     db.UpdateStatus(item.Id, QueueStatus.Queued);
@@ -310,7 +322,7 @@ public sealed partial class DownloadService : IDisposable
                     item.ErrorMessage = null;
                 }
 
-                if (item != null && item.Status == QueueStatus.Queued)
+                if (item.Status == QueueStatus.Queued)
                 {
                     queuedItems.Add(item);
                 }
@@ -348,11 +360,19 @@ public sealed partial class DownloadService : IDisposable
                     break;
                 }
 
+                // Deleting the item stops its download. This is in place before the item is read, so a delete is
+                // either seen here or stops what follows.
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                var itemToken = stop.Token;
+                _running[candidate.Id] = stop;
+
                 // Re-check under the lock: another caller may have processed this item while this
-                // run waited for the semaphore, and re-downloading would clobber edited tags.
+                // run waited for the semaphore, and re-downloading would clobber edited tags. Its kind may
+                // have been turned off since, and it then stays queued.
                 var item = db.GetItemById(candidate.Id);
-                if (item == null || item.Status != QueueStatus.Queued)
+                if (item == null || item.Status != QueueStatus.Queued || !IsEnabled(item.Kind))
                 {
+                    _running.TryRemove(candidate.Id, out _);
                     continue;
                 }
 
@@ -361,7 +381,7 @@ public sealed partial class DownloadService : IDisposable
                 try
                 {
                     // Playlist-imported tracks have no URL yet: find the YouTube upload first.
-                    if (string.IsNullOrEmpty(item.Url) && !await ResolvePlaylistTrackAsync(ytdl, toolOptions, item, cancellationToken).ConfigureAwait(false))
+                    if (string.IsNullOrEmpty(item.Url) && !await ResolvePlaylistTrackAsync(ytdl, toolOptions, item, itemToken).ConfigureAwait(false))
                     {
                         continue;
                     }
@@ -377,7 +397,7 @@ public sealed partial class DownloadService : IDisposable
 
                     if (item.Kind == MediaKind.Video)
                     {
-                        await DownloadVideoAsync(ytdl, item, videoUrl, toolOptions, cacheDir, cancellationToken).ConfigureAwait(false);
+                        await DownloadVideoAsync(ytdl, item, videoUrl, toolOptions, cacheDir, itemToken).ConfigureAwait(false);
                         continue;
                     }
 
@@ -391,19 +411,24 @@ public sealed partial class DownloadService : IDisposable
                         // A queue item always means one video: playlist URLs are expanded into
                         // individual items at queue time, so never let yt-dlp expand one here.
                         NoPlaylist = true,
+                        BreakMatchFilters = NotLiveFilter,
                         Output = Path.Combine(cacheDir, nameWithoutExt + ".%(ext)s")
                     };
                     options = options.OverrideOptions(toolOptions);
 
                     var format = MapToAudioConversionFormat(Config.AudioFormat);
                     var runResult = await RunWithRetriesAsync(
-                        () => RunAudioDownloadAsync(ytdl, videoUrl, format, options, cancellationToken),
+                        () => RunAudioDownloadAsync(ytdl, videoUrl, format, options, itemToken),
                         result => result.Success,
                         result => result.ErrorOutput,
                         "download " + videoUrl,
-                        cancellationToken).ConfigureAwait(false);
+                        itemToken).ConfigureAwait(false);
 
-                    if (runResult.Success)
+                    if (runResult.ExitCode == FilteredExitCode)
+                    {
+                        FailLiveStream(item);
+                    }
+                    else if (runResult.Success)
                     {
                         // yt-dlp's AAC postprocessor emits an MP4 whose box header TagLib cannot
                         // parse, so every later tag read/write would otherwise hit the reactive
@@ -412,7 +437,7 @@ public sealed partial class DownloadService : IDisposable
                         // re-encode, no quality loss — so the cached file is TagLib-healthy.
                         if (Config.AudioFormat == AudioFormat.M4a)
                         {
-                            await TryRemuxContainerAsync(outputPath, cancellationToken).ConfigureAwait(false);
+                            await TryRemuxContainerAsync(outputPath, itemToken).ConfigureAwait(false);
                         }
 
                         // Refine the title from info.json unless the user supplied one at submit
@@ -433,7 +458,7 @@ public sealed partial class DownloadService : IDisposable
                         }
 
                         ApplyQueuedMetadata(item, cacheDir);
-                        await ApplyCatalogMetadataAsync(item, outputPath, spellings, cancellationToken).ConfigureAwait(false);
+                        await ApplyCatalogMetadataAsync(item, outputPath, spellings, itemToken).ConfigureAwait(false);
 
                         db.UpdateStatus(item.Id, QueueStatus.Downloaded);
                         _logger.LogDebug("Downloaded {Url} as {FileName}", FormatUtilities.SanitizeForLog(item.Url), item.FileName);
@@ -457,11 +482,24 @@ public sealed partial class DownloadService : IDisposable
                     _logger.LogDebug("Download cancelled for {Url}", FormatUtilities.SanitizeForLog(item.Url));
                     break;
                 }
+                catch (OperationCanceledException) when (itemToken.IsCancellationRequested)
+                {
+                    _logger.LogDebug("Download stopped for {Url}, which was deleted", FormatUtilities.SanitizeForLog(item.Url));
+                }
                 catch (Exception ex)
                 {
                     DeleteCachedFiles(item);
                     db.UpdateStatus(item.Id, QueueStatus.Error, ex.Message);
                     _logger.LogError(ex, "Error downloading {Url}", FormatUtilities.SanitizeForLog(item.Url));
+                }
+                finally
+                {
+                    _running.TryRemove(candidate.Id, out _);
+                    if (itemToken.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                    {
+                        // Its row is gone, so nothing else would ever delete what it left.
+                        DeleteCachedFiles(item);
+                    }
                 }
             }
         }
@@ -572,8 +610,12 @@ public sealed partial class DownloadService : IDisposable
             throw UserMessages.Argument(TranslationKeys.MessageEnterYouTubeUrl);
         }
 
-        url = normalizedUrl;
+        return ChangeUnlessImporting([id], () => ChangeUrlCore(id, normalizedUrl));
+    }
 
+    [SuppressMessage("Security", "CA3003:Review code for file path injection vulnerabilities", Justification = "File paths use GUID-based names from database lookup.")]
+    private QueueItemDto ChangeUrlCore(string id, string url)
+    {
         var db = _dbProvider.Database;
         var item = db.GetItemById(id) ?? throw UserMessages.NotFound(TranslationKeys.ErrorQueueItemNotFound);
         if (item.Status is QueueStatus.Downloading or QueueStatus.Imported)
@@ -582,6 +624,8 @@ public sealed partial class DownloadService : IDisposable
                 ? TranslationKeys.ErrorSongDownloading
                 : TranslationKeys.ErrorSongInLibrary);
         }
+
+        RequireKind(item.Kind);
 
         if (item.Status == QueueStatus.Downloaded)
         {
@@ -604,7 +648,7 @@ public sealed partial class DownloadService : IDisposable
     /// Searches YouTube for a playlist-imported track and records the best match on the item.
     /// Marks the item as Error and returns false when nothing acceptable is found.
     /// </summary>
-    private async Task<bool> ResolvePlaylistTrackAsync(YoutubeDL ytdl, OptionSet toolOptions, QueueItem item, CancellationToken cancellationToken)
+    private async Task<bool> ResolvePlaylistTrackAsync(ManagedYoutubeDL ytdl, OptionSet toolOptions, QueueItem item, CancellationToken cancellationToken)
     {
         var db = _dbProvider.Database;
         var track = item.SourceTrack;
@@ -625,7 +669,7 @@ public sealed partial class DownloadService : IDisposable
         }
 
         var search = await RunWithRetriesAsync(
-            () => ytdl.RunVideoDataFetch($"ytsearch{YouTubeMatcher.SearchResultCount}:{query}", cancellationToken, flat: true, overrideOptions: toolOptions),
+            () => ReadDataAsync(ytdl, $"ytsearch{YouTubeMatcher.SearchResultCount}:{query}", toolOptions, cancellationToken),
             result => result.Success,
             result => result.ErrorOutput,
             "search " + query,
@@ -678,7 +722,7 @@ public sealed partial class DownloadService : IDisposable
     /// returns an acceptable match, or null. Results are held to the usual title, artist and
     /// length rules, so a wrong ISRC cannot pick a wrong song.
     /// </summary>
-    private async Task<MatchResult?> SearchByIsrcAsync(YoutubeDL ytdl, OptionSet toolOptions, PlaylistTrack track, CancellationToken cancellationToken)
+    private async Task<MatchResult?> SearchByIsrcAsync(ManagedYoutubeDL ytdl, OptionSet toolOptions, PlaylistTrack track, CancellationToken cancellationToken)
     {
         var isrc = track.Isrc?.Trim();
         if (string.IsNullOrEmpty(isrc) || isrc.Length != 12 || !isrc.All(char.IsLetterOrDigit))
@@ -687,7 +731,7 @@ public sealed partial class DownloadService : IDisposable
         }
 
         var search = await RunWithRetriesAsync(
-            () => ytdl.RunVideoDataFetch($"ytsearch3:{isrc}", cancellationToken, flat: true, overrideOptions: toolOptions),
+            () => ReadDataAsync(ytdl, $"ytsearch3:{isrc}", toolOptions, cancellationToken),
             result => result.Success,
             result => result.ErrorOutput,
             "ISRC search " + isrc,
@@ -708,12 +752,12 @@ public sealed partial class DownloadService : IDisposable
     /// null. The search lists songs without their length or artist, so the top few are read in
     /// full and held to the same rules as regular search results.
     /// </summary>
-    private async Task<MatchResult?> SearchYouTubeMusicAsync(YoutubeDL ytdl, OptionSet toolOptions, PlaylistTrack track, CancellationToken cancellationToken)
+    private async Task<MatchResult?> SearchYouTubeMusicAsync(ManagedYoutubeDL ytdl, OptionSet toolOptions, PlaylistTrack track, CancellationToken cancellationToken)
     {
         var url = YouTubeMatcher.BuildMusicSearchUrl(track);
         var listOptions = new OptionSet { PlaylistItems = string.Create(CultureInfo.InvariantCulture, $"1:{YouTubeMatcher.MusicSearchResultCount}") }.OverrideOptions(toolOptions);
         var search = await RunWithRetriesAsync(
-            () => ytdl.RunVideoDataFetch(url, cancellationToken, flat: true, overrideOptions: listOptions),
+            () => ReadDataAsync(ytdl, url, listOptions, cancellationToken),
             result => result.Success,
             result => result.ErrorOutput,
             "YouTube Music search " + track.Title,
@@ -729,7 +773,7 @@ public sealed partial class DownloadService : IDisposable
                      .Where(IsValidVideoId)
                      .Take(YouTubeMatcher.MusicSearchResultCount))
         {
-            var video = await ytdl.RunVideoDataFetch("https://www.youtube.com/watch?v=" + id, cancellationToken, overrideOptions: toolOptions).ConfigureAwait(false);
+            var video = await ReadDataAsync(ytdl, "https://www.youtube.com/watch?v=" + id, toolOptions, cancellationToken).ConfigureAwait(false);
             if (video.Success && video.Data != null)
             {
                 // YouTube Music names the song and artist; fall back to the video title and channel.
@@ -797,9 +841,16 @@ public sealed partial class DownloadService : IDisposable
     /// marking the affected items as Error instead of disappearing with the discarded task.
     /// </summary>
     /// <param name="ids">The queue item ids to process, or null/empty for all queued items.</param>
+    /// <exception cref="ArgumentException">Every given item is of a kind that is off in Settings.</exception>
     public void StartProcessing(IReadOnlyList<string>? ids = null)
     {
         var db = _dbProvider.Database;
+        var kinds = (ids ?? []).Select(db.GetItemById).OfType<QueueItem>().Select(item => item.Kind).Distinct().ToList();
+        if (kinds.Count > 0 && !kinds.Exists(IsEnabled))
+        {
+            RequireKind(kinds[0]);
+        }
+
         var targetIds = ids is { Count: > 0 }
             ? ids.ToList()
             : db.GetItemsByStatus(QueueStatus.Queued).Select(i => i.Id).ToList();
@@ -1629,6 +1680,13 @@ public sealed partial class DownloadService : IDisposable
             return result;
         }
 
+        // An unplugged drive must not be filled in as an ordinary folder on the system disk.
+        if (!Directory.Exists(libraryPath))
+        {
+            result.Errors.Add(StolonTranslations.Format(TranslationKeys.ErrorMusicLibraryMissing, null, libraryPath));
+            return result;
+        }
+
         var cacheDir = _dbProvider.GetAudioCacheDirectory();
         var spellings = _libraryService.GetArtistSpellings();
 
@@ -2048,19 +2106,88 @@ public sealed partial class DownloadService : IDisposable
     // ===== Delete / Reset Operations =====
 
     /// <summary>
-    /// Deletes a cached file and its database entry.
+    /// Deletes a cached file and its database entry, and stops its download when it is running.
     /// </summary>
+    /// <param name="id">The queue item ID.</param>
+    /// <exception cref="InvalidOperationException">The video is being imported.</exception>
     [SuppressMessage("Security", "CA3003:Review code for file path injection vulnerabilities", Justification = "File paths use GUID-based names from database lookup.")]
     public void DeleteCachedFile(string id)
     {
         var db = _dbProvider.Database;
-        var item = db.GetItemById(id);
-
-        if (item != null)
+        var item = ChangeUnlessImporting([id], () =>
         {
-            DeleteCachedFiles(item);
+            var found = db.GetItemById(id);
             db.DeleteItem(id);
-            _logger.LogDebug("Deleted cached file for queue item {Id}", id);
+            return found;
+        });
+        if (item == null)
+        {
+            return;
+        }
+
+        StopDownload(id);
+        DeleteCachedFiles(item);
+        _logger.LogDebug("Deleted cached file for queue item {Id}", id);
+    }
+
+    // Stops one item's download. yt-dlp is dead when this returns, and the run goes on with the next item.
+    private void StopDownload(string id)
+    {
+        if (!_running.TryGetValue(id, out var stop))
+        {
+            return;
+        }
+
+        try
+        {
+            stop.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // It finished just now.
+        }
+    }
+
+    /// <summary>
+    /// Claims a video for an import, so it cannot be changed or deleted until <see cref="EndImport"/>.
+    /// </summary>
+    /// <param name="id">The queue item ID.</param>
+    internal void BeginImport(string id)
+    {
+        lock (_importing)
+        {
+            _importing.Add(id);
+        }
+    }
+
+    /// <summary>Releases a video claimed by <see cref="BeginImport"/>.</summary>
+    /// <param name="id">The queue item ID.</param>
+    internal void EndImport(string id)
+    {
+        lock (_importing)
+        {
+            _importing.Remove(id);
+        }
+    }
+
+    /// <summary>
+    /// Makes a change to queue items that no import may be using.
+    /// </summary>
+    /// <param name="ids">The queue item IDs.</param>
+    /// <param name="change">The change.</param>
+    /// <typeparam name="T">What the change returns.</typeparam>
+    /// <returns>What the change returned.</returns>
+    /// <exception cref="InvalidOperationException">One of them is being imported. Nothing is changed.</exception>
+    internal T ChangeUnlessImporting<T>(IEnumerable<string> ids, Func<T> change)
+    {
+        lock (_importing)
+        {
+            if (ids.Any(_importing.Contains))
+            {
+                throw UserMessages.Conflict(TranslationKeys.ErrorVideoImporting);
+            }
+
+            return change();
         }
     }
 
@@ -2572,7 +2699,7 @@ public sealed partial class DownloadService : IDisposable
         options.ExtractAudio = true;
         options.AudioFormat = format;
         options = options.OverrideOptions(overrides);
-        return YtDlpRunner.RunAsync(ytdl.YoutubeDLPath, options + " -- \"" + url + "\"", _logger, cancellationToken);
+        return RunDownloadAsync(ytdl, options, url, cancellationToken);
     }
 
     private ManagedYoutubeDL CreateYoutubeDL()

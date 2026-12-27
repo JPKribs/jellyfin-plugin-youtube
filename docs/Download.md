@@ -29,13 +29,13 @@ Only `youtube.com`, `www.youtube.com`, `m.youtube.com`, `music.youtube.com` and 
 | **Video codec** | H.264, VP9, or AV1 when YouTube has it at that quality, or the best available |
 | **Audio codec** | AAC or Opus |
 
-A video link can be a single video, a playlist, or a channel. A link to one video inside a playlist queues the whole playlist, the same as for audio.
+A video link can be a single video, a playlist, or a channel. A link to one video that also names a playlist, as YouTube copies it while a playlist plays, queues only that video. Use the link of the playlist itself to queue all of it. A live stream cannot be downloaded until it has ended, and a playlist leaves it out. All of this is the same for audio, except that an audio playlist queues a live stream and shows it as failed.
 
 ### Duplicate videos
 
-A video whose name is taken is not queued. A name is taken while another video in the queue has it, or while the video library has a folder with that name, whatever its case. A single video is refused with its name, and a playlist queues the rest and says how many it left out.
+A video whose name is taken is not queued. A name is taken while another video in the queue has it, or while the video library has a folder with that name, whatever its case. A folder that is empty, or holds only hidden files or the details, poster, and subtitles of a missing video, does not count. A single video is refused with its name, and a playlist queues the rest and says how many it left out.
 
-Turn on **Replace duplicate videos** in [Settings](Settings.md#video-import) to queue a video the library already has. Importing it then replaces the one in the library.
+Turn on **Replace duplicate videos** in [Settings](Settings.md#video-import) to queue a video the library already has. Importing it then replaces the one in the library, along with its details, poster, and subtitles.
 
 ## Import a playlist from another service
 

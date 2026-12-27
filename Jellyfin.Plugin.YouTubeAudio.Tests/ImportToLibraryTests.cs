@@ -253,4 +253,23 @@ public sealed class ImportToLibraryTests
 
     private static TagLib.Tag Tag(string title, string artist, uint track)
         => new TagLib.Id3v2.Tag { Title = title, Performers = [artist], Track = track };
+
+    /// <summary>
+    /// A library folder that is gone, as with an unplugged drive, is reported and not created.
+    /// True: the song stays in Import.
+    /// False: songs fill the system disk where the drive was.
+    /// </summary>
+    [Fact]
+    public async Task Import_LibraryMissing_IsReported()
+    {
+        using var fx = new ServiceFixture();
+        var item = fx.AddDownloaded("Song", "Artist", "Album", 1);
+        System.IO.Directory.Delete(fx.Library, recursive: true);
+
+        var result = await fx.Service.ImportToLibraryAsync([item.Id]);
+
+        Assert.Contains(fx.Library, Assert.Single(result.Errors), System.StringComparison.Ordinal);
+        Assert.False(System.IO.Directory.Exists(fx.Library));
+        Assert.NotNull(fx.Db.GetItemById(item.Id));
+    }
 }

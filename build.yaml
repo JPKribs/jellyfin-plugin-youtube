@@ -1,7 +1,7 @@
 ---
 name: "YouTube"
 guid: "7323ea64-a200-4265-ab8f-e7ae27d06c38"
-version: "12.4.9.0"
+version: "12.4.9.1"
 targetAbi: "12.4.0.0"
 framework: "net10.0"
 overview: "Download YouTube audio and video into your libraries."
@@ -15,21 +15,18 @@ artifacts:
 - "YoutubeDLSharp.dll"
 - "TagLibSharp.dll"
 changelog:
-  added:
-  - Video downloads, which save YouTube videos and playlists to a home video library as MP4, MKV, or WebM. Turn on Enable video in Settings to use them
-  - Video folders, one per video, holding the video, an NFO file with its details, a 16:9 poster, and any subtitles
-  - Watch, which checks YouTube playlists on a schedule and downloads what was added to them as audio or video
-  - Import automatically, for songs and for videos, with a separate setting for what approved users download
-  - A user page at /youtube that installs on a phone or computer as an app
-  - Approved users for video, apart from the ones for audio
-  - Update yt-dlp, a scheduled task that runs only when it is given a schedule
   changed:
-  - The plugin is named YouTube and has a new logo
-  - Download and Queue are separate tools
-  - Settings has three groups, Audio, Video, and System, that open and close. Audio and Video each have a switch, and their settings show only while it is on
-  - A video whose name is already taken is left out of the queue, unless Replace duplicate videos is on
-  - The old user page address leads to /youtube
-  developer:
-  - The queue database is schema 7. Older releases can still open it
-  - Adds the routes under YouTubeAudio/Videos and YouTubeAudio/Watches, and YouTube/Download/Access
-  - Submitting a download takes a Kind of Audio or Video, and answers with how many duplicates were left out
+  - A live stream is not downloaded until it has ended. It shows why, and the queue goes on
+  - A video cannot be changed or deleted while it is being imported
+  - Watch and Dashboard show a playlist as off while its kind is off in Settings
+  fixed:
+  - A line from yt-dlp that was not JSON could stop Jellyfin while a link was read. It is passed over
+  - Turning audio or video off left its queued downloads running. They wait until it is on again
+  - Deleting a download that was running left it running and its file in the cache. It stops, and its files are deleted
+  - Import could hide the songs or videos that were waiting. It shows the kind that has something waiting
+  - A playlist with private videos could go over the limit for approved users and be cut short. It is refused
+  - What an interrupted import left behind could block a video for good. It is cleaned up
+  - Songs were imported to a new folder when the music library's drive was missing. They wait in Import
+  - A replaced video could keep its old details and poster. They are deleted with it
+  - A subtitle YouTube refused left no note in Import. It leaves one
+  - Uninstalling could bring back YouTube Audio 12.4.8.0. Old versions are removed when the server starts

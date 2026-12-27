@@ -29,7 +29,7 @@ public sealed class PlaylistWatchTests : IDisposable
     {
         _watches = new PlaylistWatchService(_fx.Service, _fx.Provider, NullLogger<PlaylistWatchService>.Instance)
         {
-            ReadPlaylist = (_, _) => Task.FromResult(_unavailable ? null : new PlaylistListing("Evening Concerts", _playlist.ToList()))
+            ReadPlaylist = (_, _) => Task.FromResult(_unavailable ? null : new PlaylistListing("Evening Concerts", _playlist.ToList(), _playlist.Count))
         };
     }
 

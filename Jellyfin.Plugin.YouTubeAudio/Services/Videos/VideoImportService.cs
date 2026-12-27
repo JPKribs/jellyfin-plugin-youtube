@@ -22,6 +22,8 @@ public sealed class VideoImportService : IDisposable
     /// <summary>What follows a video's name in its poster's file name.</summary>
     internal const string PosterSuffix = "-poster.jpeg";
 
+    private const string TemporaryExtension = ".tmp";
+
     private static readonly string[] _videoExtensions = [".mp4", ".mkv", ".webm", ".m4v", ".mov", ".avi"];
 
     private readonly DownloadService _downloadService;
@@ -62,17 +64,21 @@ public sealed class VideoImportService : IDisposable
     /// <returns>The edited videos, with the places they are imported to.</returns>
     /// <exception cref="ArgumentException">A title is blank, or a date is not usable. Nothing is saved.</exception>
     /// <exception cref="FileNotFoundException">A video is not a downloaded one. Nothing is saved.</exception>
+    /// <exception cref="InvalidOperationException">A video is being imported. Nothing is saved.</exception>
     public List<VideoDownloadDto> Update(IReadOnlyList<VideoUpdateRequest> requests)
     {
         ArgumentNullException.ThrowIfNull(requests);
 
-        var items = requests.Select(request => Apply(GetDownloaded(request.Id), request)).ToList();
-        foreach (var item in items)
+        return _downloadService.ChangeUnlessImporting(requests.Select(request => request.Id), () =>
         {
-            _dbProvider.Database.UpdateVideo(item);
-        }
+            var items = requests.Select(request => Apply(GetDownloaded(request.Id), request)).ToList();
+            foreach (var item in items)
+            {
+                _dbProvider.Database.UpdateVideo(item);
+            }
 
-        return items.Select(ToDto).ToList();
+            return items.Select(ToDto).ToList();
+        });
     }
 
     /// <summary>
@@ -140,23 +146,30 @@ public sealed class VideoImportService : IDisposable
                     break;
                 }
 
-                var item = Find(id);
-                var source = item == null ? null : _downloadService.GetCachedFilePath(item.FileName);
-                if (item == null || source == null)
-                {
-                    result.Errors.Add(StolonTranslations.Get(TranslationKeys.ErrorDownloadedFileNotFound, language));
-                    continue;
-                }
-
+                // Claimed before it is read, so a change is either in what is read or refused.
+                _downloadService.BeginImport(id);
+                QueueItem? item = null;
                 try
                 {
+                    item = Find(id);
+                    var source = item == null ? null : _downloadService.GetCachedFilePath(item.FileName);
+                    if (item == null || source == null)
+                    {
+                        result.Errors.Add(StolonTranslations.Get(TranslationKeys.ErrorDownloadedFileNotFound, language));
+                        continue;
+                    }
+
                     // Moving to another drive copies the whole video, so it runs off the request's thread.
                     await Task.Run(() => ImportOne(item, source, library, imported, result), CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
                 {
-                    result.Errors.Add(StolonTranslations.Format(TranslationKeys.ErrorImportVideo, language, item.Title ?? item.Url, ex.Message));
-                    _logger.LogWarning(ex, "Error importing video {Id}", item.Id);
+                    result.Errors.Add(StolonTranslations.Format(TranslationKeys.ErrorImportVideo, language, item?.Title ?? item?.Url ?? id, ex.Message));
+                    _logger.LogWarning(ex, "Error importing video {Id}", id);
+                }
+                finally
+                {
+                    _downloadService.EndImport(id);
                 }
             }
         }
@@ -186,20 +199,22 @@ public sealed class VideoImportService : IDisposable
         }
 
         Directory.CreateDirectory(destination.Folder);
+        DeleteTemporaryFiles(destination.Folder);
         MoveIntoPlace(source, destination);
-        if (destination.IsDuplicate)
+        // Whatever else has this name belongs to the video that was here: another file type, other subtitles, or details
+        // and a poster the new one may bring none of.
+        foreach (var extension in _videoExtensions.Where(e => e != destination.Extension))
         {
-            // The old copy may have been another file type or had other subtitles.
-            foreach (var extension in _videoExtensions.Where(e => e != destination.Extension))
-            {
-                File.Delete(destination.Beside(extension));
-            }
-
-            foreach (var subtitle in FindSubtitles(destination.VideoPath))
-            {
-                File.Delete(subtitle.Path);
-            }
+            File.Delete(destination.Beside(extension));
         }
+
+        foreach (var subtitle in FindSubtitles(destination.VideoPath))
+        {
+            File.Delete(subtitle.Path);
+        }
+
+        File.Delete(destination.Beside(".nfo"));
+        File.Delete(destination.Beside(PosterSuffix));
 
         try
         {
@@ -224,11 +239,24 @@ public sealed class VideoImportService : IDisposable
         _logger.LogDebug("Imported video to {Path}", destination.VideoPath);
     }
 
+    // Deletes the half copied videos that imports the server did not live to finish left in a folder. One import runs at a
+    // time, so none is in use.
+    private static void DeleteTemporaryFiles(string folder)
+    {
+        foreach (var file in Directory.EnumerateFiles(folder, ".*" + TemporaryExtension))
+        {
+            if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(file)[1..], "N", out _))
+            {
+                File.Delete(file);
+            }
+        }
+    }
+
     // Moves the video under a hidden name first, so a scan never sees half a file and a failed copy never damages the
     // video it was to replace.
     private static void MoveIntoPlace(string source, VideoDestination destination)
     {
-        var temporary = Path.Combine(destination.Folder, "." + Guid.NewGuid().ToString("N") + ".tmp");
+        var temporary = Path.Combine(destination.Folder, "." + Guid.NewGuid().ToString("N") + TemporaryExtension);
         try
         {
             File.Move(source, temporary);
@@ -259,16 +287,12 @@ public sealed class VideoImportService : IDisposable
         var poster = Path.ChangeExtension(source, DownloadService.PosterExtension);
         if (File.Exists(poster))
         {
-            File.Move(poster, destination.Beside(PosterSuffix), destination.IsDuplicate);
+            File.Move(poster, destination.Beside(PosterSuffix), overwrite: true);
         }
 
         foreach (var (language, path) in FindSubtitles(source))
         {
-            var target = destination.Beside("." + language + ".srt");
-            if (destination.IsDuplicate || !File.Exists(target))
-            {
-                File.Move(path, target, destination.IsDuplicate);
-            }
+            File.Move(path, destination.Beside("." + language + ".srt"), overwrite: true);
         }
     }
 

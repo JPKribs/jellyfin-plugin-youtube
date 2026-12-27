@@ -200,7 +200,218 @@ public sealed class VideoServiceTests : IDisposable
         Assert.Empty(fx.Db.GetAllItems());
     }
 
+    /// <summary>
+    /// A kind turned off after something was queued downloads nothing more.
+    /// True: the video stays queued, starting it or changing its link is refused, and it downloads once video is on again.
+    /// False: a library that was turned off keeps filling.
+    /// </summary>
+    [SkippableFact]
+    public async Task Process_KindTurnedOff_LeavesItQueued()
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses a shell script as yt-dlp.");
+        using var fx = Fixture(WriteVideo + "\nexit 0");
+        var item = (await fx.Service.QueueVideosAsync("https://youtu.be/abc", null, "One")).Items[0];
+        fx.Plugin.Configuration.VideoEnabled = false;
+
+        await fx.Service.ProcessQueueAsync(CancellationToken.None, [item.Id]);
+        await fx.Service.ProcessQueueAsync(CancellationToken.None);
+        Assert.Equal(QueueStatus.Queued, fx.Db.GetItemById(item.Id)!.Status);
+        Assert.Throws<ArgumentException>(() => fx.Service.StartProcessing([item.Id]));
+        Assert.Throws<ArgumentException>(() => fx.Service.ChangeUrl(item.Id, "https://youtu.be/def"));
+
+        fx.Plugin.Configuration.VideoEnabled = true;
+        await fx.Service.ProcessQueueAsync(CancellationToken.None, [item.Id]);
+        Assert.Equal(QueueStatus.Downloaded, fx.Db.GetItemById(item.Id)!.Status);
+    }
+
+    /// <summary>
+    /// A live stream is passed over, as one can last for years.
+    /// True: the item says why it failed, and the next one downloads.
+    /// False: the queue waits for the stream to end, or a song without a file is ready to import.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(MediaKind.Audio)]
+    [InlineData(MediaKind.Video)]
+    public async Task Process_LiveStream_IsPassedOver(MediaKind kind)
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses a shell script as yt-dlp.");
+        using var fx = Fixture("case \"$*\" in *'--break-match-filters !is_live'*) ;; *) sleep 60;; esac\ncase \"$*\" in *live1*) exit 101;; esac\n" + WriteVideo + "\nexit 0");
+        var ids = kind == MediaKind.Video
+            ? new[] { (await fx.Service.QueueVideosAsync("https://youtu.be/live1", null, "Radio")).Items[0].Id, (await fx.Service.QueueVideosAsync("https://youtu.be/abc", null, "One")).Items[0].Id }
+            : [(await fx.Service.QueueUrlAsync("https://youtu.be/live1"))[0].Id];
+
+        await fx.Service.ProcessQueueAsync(CancellationToken.None, ids);
+
+        var live = fx.Db.GetItemById(ids[0])!;
+        Assert.Equal(QueueStatus.Error, live.Status);
+        Assert.Contains("live stream", live.ErrorMessage, StringComparison.Ordinal);
+        Assert.All(ids.Skip(1), id => Assert.Equal(QueueStatus.Downloaded, fx.Db.GetItemById(id)!.Status));
+    }
+
+    /// <summary>
+    /// Deleting an item stops its download.
+    /// True: yt-dlp stops at once, nothing is left in the cache, and the next item downloads.
+    /// False: the download goes on, and leaves a file nothing lists.
+    /// </summary>
+    [SkippableFact]
+    public async Task Delete_WhileDownloading_StopsIt()
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses a shell script as yt-dlp.");
+        using var fx = Fixture("case \"$*\" in *slow1*) printf part > \"$(printf '%s' \"$out\" | sed 's/%(ext)s/mp4.part/')\"; sleep 30;; esac\n" + WriteVideo + "\nexit 0");
+        var slow = (await fx.Service.QueueVideosAsync("https://youtu.be/slow1", null, "Slow")).Items[0].Id;
+        var next = (await fx.Service.QueueVideosAsync("https://youtu.be/abc", null, "Next")).Items[0].Id;
+        var run = fx.Service.ProcessQueueAsync(CancellationToken.None, [slow, next]);
+        for (var tries = 0; tries < 200 && Directory.GetFiles(fx.CacheDir).Length == 0; tries++)
+        {
+            await Task.Delay(25);
+        }
+
+        fx.Service.DeleteCachedFile(slow);
+        await run.WaitAsync(TimeSpan.FromSeconds(15));
+
+        Assert.Equal(next, Assert.Single(fx.Db.GetAllItems()).Id);
+        Assert.Equal(QueueStatus.Downloaded, fx.Db.GetItemById(next)!.Status);
+        Assert.All(Directory.GetFiles(fx.CacheDir), file => Assert.StartsWith(Path.GetFileNameWithoutExtension(fx.Db.GetItemById(next)!.FileName), Path.GetFileName(file), StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A line from yt-dlp that is not JSON is passed over when a link is read.
+    /// True: the playlist is still read.
+    /// False: Jellyfin ends, as an exception on a background thread does that.
+    /// </summary>
+    [SkippableFact]
+    public async Task QueueUrl_StrayLineBeforeTheJson_StillReadsThePlaylist()
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses a shell script as yt-dlp.");
+        using var fx = Fixture("""echo 'a stray line'; echo '{"_type":"playlist","id":"PL1","title":"E","entries":[{"_type":"url","id":"aaa","title":"One"},{"_type":"url","id":"bbb","title":"Two"}]}'; exit 0""");
+
+        Assert.Equal(2, (await fx.Service.QueueUrlAsync("https://www.youtube.com/playlist?list=PL1")).Count);
+    }
+
+    /// <summary>
+    /// A link to a video opened from a playlist is that one video.
+    /// True: one item is queued for each kind, without the playlist being read.
+    /// False: a link copied while a playlist played queues all of it.
+    /// </summary>
+    [SkippableFact]
+    public async Task Queue_VideoLinkNamingAPlaylist_QueuesOneVideo()
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses a shell script as yt-dlp.");
+        using var fx = Fixture("""echo '{"_type":"playlist","id":"PL1","title":"E","entries":[{"_type":"url","id":"aaa","title":"One"},{"_type":"url","id":"bbb","title":"Two"}]}'; exit 0""");
+
+        Assert.Single((await fx.Service.QueueVideosAsync("https://www.youtube.com/watch?v=aaa&list=PL1", null, "One")).Items);
+        Assert.Single(await fx.Service.QueueUrlAsync("https://www.youtube.com/watch?v=aaa&list=PL1"));
+    }
+
+    /// <summary>
+    /// The playlist limit counts every entry that was read, and live streams in a playlist are left out.
+    /// True: three entries are over a limit of two though one is private, and without a limit only the two videos queue.
+    /// False: a playlist over the limit is cut short without a word.
+    /// </summary>
+    [SkippableFact]
+    public async Task QueueVideos_LimitCountsPrivateVideos()
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses a shell script as yt-dlp.");
+        using var fx = Fixture("""echo '{"_type":"playlist","id":"PL1","title":"E","entries":[{"_type":"url","id":"aaa","title":"One"},{"_type":"url","id":"ccc","title":"[Private video]"},{"_type":"url","id":"bbb","title":"Two"},{"_type":"url","id":"ddd","title":"Radio","live_status":"is_live"}]}'; exit 0""");
+
+        await Assert.ThrowsAsync<Services.PlaylistTooLargeException>(() => fx.Service.QueueVideosAsync("https://www.youtube.com/playlist?list=PL1", null, null, 3));
+        Assert.Equal(2, (await fx.Service.QueueVideosAsync("https://www.youtube.com/playlist?list=PL1", null, null)).Items.Count);
+    }
+
+    /// <summary>
+    /// yt-dlp only warns about a subtitle it could not download, and reports success.
+    /// True: the video's note says so, and another warning adds none.
+    /// False: a video without its subtitles looks complete.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("WARNING: Unable to download video subtitles for 'en': HTTP Error 429: Too Many Requests", true)]
+    [InlineData("WARNING: ffmpeg is old", false)]
+    public async Task Process_SubtitleRefused_IsNoted(string warning, bool noted)
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses a shell script as yt-dlp.");
+        using var fx = Fixture(WriteVideo + "\necho \"" + warning + "\" >&2\nexit 0");
+        var item = (await fx.Service.QueueVideosAsync("https://youtu.be/abc", null, "One")).Items[0];
+
+        await fx.Service.ProcessQueueAsync(CancellationToken.None, [item.Id]);
+
+        Assert.Equal(noted, Assert.Single(fx.Videos.GetVideos()).Note?.Contains("429", StringComparison.Ordinal) == true);
+        Assert.Equal(!noted, fx.Videos.GetVideos()[0].Note == null);
+    }
+
     // MARK: Import
+
+    /// <summary>
+    /// Replacing a video takes its details and poster away with it.
+    /// True: with both extras off, only the new video is left.
+    /// False: the new video shows the old one's description and picture.
+    /// </summary>
+    [Fact]
+    public async Task Import_Replacing_LeavesNothingOfTheOldVideo()
+    {
+        using var fx = new ServiceFixture(c => c.ReplaceDuplicateVideos = true);
+        await fx.Videos.ImportAsync([fx.AddVideo("One", "old").Id], null);
+        fx.Plugin.Configuration.SaveVideoNfo = false;
+        var again = fx.AddVideo("One", "new");
+        foreach (var extra in Directory.GetFiles(fx.CacheDir, Path.GetFileNameWithoutExtension(again.FileName) + ".*").Where(f => !f.EndsWith(".mp4", StringComparison.Ordinal)))
+        {
+            File.Delete(extra);
+        }
+
+        await fx.Videos.ImportAsync([again.Id], null);
+
+        Assert.Equal(["One/One.mp4"], fx.VideoFiles());
+    }
+
+    /// <summary>
+    /// What an import the server did not live to finish left behind does not take the name.
+    /// True: the video can be queued and imported, and the half copied file is gone.
+    /// False: it is skipped as a duplicate for good. A folder with files of its own is still left alone.
+    /// </summary>
+    [Fact]
+    public async Task Import_LeftoversInTheFolder_AreNotADuplicate()
+    {
+        using var fx = new ServiceFixture(c => c.YtDlpPath = "/nonexistent/yt-dlp");
+        var folder = Directory.CreateDirectory(Path.Combine(fx.VideoLibrary, "One")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(folder, "." + Guid.NewGuid().ToString("N") + ".tmp"), "half");
+        await File.WriteAllTextAsync(Path.Combine(folder, "One.nfo"), "old");
+        await File.WriteAllTextAsync(Path.Combine(folder, "One-poster.jpeg"), "old");
+        await File.WriteAllTextAsync(Path.Combine(folder, "One.en.srt"), "old");
+        await File.WriteAllTextAsync(Path.Combine(folder, ".DS_Store"), "mac");
+        Directory.CreateDirectory(Path.Combine(fx.VideoLibrary, "Trip"));
+        await File.WriteAllTextAsync(Path.Combine(fx.VideoLibrary, "Trip", "holiday.mov"), "family");
+
+        var queued = Assert.Single((await fx.Service.QueueVideosAsync("https://youtu.be/abc", null, "One")).Items);
+        await Assert.ThrowsAsync<ArgumentException>(() => fx.Service.QueueVideosAsync("https://youtu.be/def", null, "Trip"));
+        fx.Service.DeleteCachedFile(queued.Id);
+        var trip = fx.AddVideo("Trip", "def");
+        var result = await fx.Videos.ImportAsync([fx.AddVideo("One", "abc").Id, trip.Id], null);
+
+        Assert.Single(result.ImportedIds);
+        Assert.Equal([trip.Id], result.SkippedIds);
+        Assert.Equal([".DS_Store", "One-poster.jpeg", "One.en.srt", "One.mp4", "One.nfo"], Directory.GetFiles(folder).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+        Assert.Equal("poster", await File.ReadAllTextAsync(Path.Combine(folder, "One-poster.jpeg")));
+    }
+
+    /// <summary>
+    /// A video being moved into the library cannot be changed.
+    /// True: editing, deleting and changing its link are refused until the import is over.
+    /// False: the change is lost, or a deleted video reaches the library.
+    /// </summary>
+    [Fact]
+    public void Change_WhileImporting_IsRefused()
+    {
+        using var fx = new ServiceFixture();
+        var item = fx.AddVideo("One", "abc");
+        fx.Service.BeginImport(item.Id);
+
+        Assert.Throws<InvalidOperationException>(() => fx.Videos.Update([new() { Id = item.Id, Title = "Two" }]));
+        Assert.Throws<InvalidOperationException>(() => fx.Service.DeleteCachedFile(item.Id));
+        Assert.Throws<InvalidOperationException>(() => fx.Service.ChangeUrl(item.Id, "https://youtu.be/def"));
+        Assert.Equal("One", Assert.Single(fx.Videos.GetVideos()).Title);
+
+        fx.Service.EndImport(item.Id);
+        Assert.Equal("Two", fx.Videos.Update([new() { Id = item.Id, Title = "Two" }])[0].Title);
+    }
 
     /// <summary>
     /// Importing gives a video a folder with its name, holding it, its details, its poster and its subtitles.

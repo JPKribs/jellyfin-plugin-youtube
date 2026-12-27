@@ -58,6 +58,7 @@ public class VideosController : ControllerBase
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     public ActionResult<VideoListResponse> SaveDetails([FromBody] List<VideoUpdateRequest> requests)
     {
         try
@@ -71,6 +72,10 @@ public class VideosController : ControllerBase
         catch (FileNotFoundException ex)
         {
             return NotFound(UserMessages.ErrorBody(ex, Request));
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(UserMessages.ErrorBody(ex, Request));
         }
     }
 

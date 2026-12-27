@@ -19,11 +19,12 @@ import {
 // Inputs
 // t [object]: The translations handle.
 // watch [object]: The PlaylistWatchDto.
+// kinds [object]: Whether Audio and Video are on in Settings.
 //
 // Output
 // [object]: { label, color }.
-export function watchStatus(t, watch) {
-    if (!watch.Enabled) return { label: t.tr('Off'), color: 'gray' };
+export function watchStatus(t, watch, kinds) {
+    if (!watch.Enabled || !kinds[watch.Kind]) return { label: t.tr('Off'), color: 'gray' };
     return watch.Error ? { label: t.tr('HeaderError'), color: 'red' } : { label: t.tr('StatusOn'), color: 'green' };
 }
 
@@ -70,10 +71,10 @@ export default function (view) {
     // Output
     // [Promise]: Settles once the list is drawn.
     function load() {
-        Shared.getConfig()
+        return Shared.getConfig()
             .then(function (config) { _enabledKinds = { Audio: config.AudioEnabled !== false, Video: config.VideoEnabled === true }; })
-            .catch(function () { return null; });
-        return Shared.apiRequest('Watches', 'GET')
+            .catch(function () { return null; })
+            .then(function () { return Shared.apiRequest('Watches', 'GET'); })
             .then(function (watches) { _list.setItems(watches || []); })
             .catch(function (err) { return reportError(err, t.tr('ErrorWatchesUnavailable')); });
     }
@@ -98,9 +99,9 @@ export default function (view) {
             icon: watch.Kind === 'Video' ? 'video_library' : 'queue_music',
             title: watch.Name,
             subtitle: t.tr(watch.Kind) + ' \u00b7 ' + watch.Url,
-            status: watchStatus(t, watch),
-            detail: checkText(t, watch, Date.now()),
-            error: watch.Error,
+            status: watchStatus(t, watch, _enabledKinds),
+            detail: _enabledKinds[watch.Kind] ? checkText(t, watch, Date.now()) : t.tr(watch.Kind === 'Video' ? 'ErrorVideoOff' : 'ErrorAudioOff'),
+            error: _enabledKinds[watch.Kind] ? watch.Error : null,
             actions: [
                 { label: t.tr('ButtonCheckNow'), icon: 'refresh', value: 'check', disabled: !_enabledKinds[watch.Kind] },
                 { label: t.tr(watch.Enabled ? 'DisablePlugin' : 'EnablePlugin'), icon: watch.Enabled ? 'pause' : 'play_arrow', value: 'toggle' },

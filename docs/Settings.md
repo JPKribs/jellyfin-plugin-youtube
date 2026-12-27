@@ -6,7 +6,7 @@ Configure the plugin before your first download.
 
 Each section inside a group saves on its own. The full width **Save** at the end of a section saves only that section. The line above it says when the section has unsaved changes, and whether the save worked.
 
-**Settings** has three groups, **Audio**, **Video**, and **System**. Each opens with a click on its title and holds its own sections, which open the same way. The icon of **Audio** and **Video** is green while that kind is on and gray while it is off. **Enable audio** and **Enable video** turn each kind on or off, and save as soon as you select them. Audio is on and video is off until you change them. A kind that is off shows no settings, cannot be downloaded by anyone, and its watched playlists are not checked. Its library, queue, and settings stay.
+**Settings** has three groups, **Audio**, **Video**, and **System**. Each opens with a click on its title and holds its own sections, which open the same way. The icon of **Audio** and **Video** is green while that kind is on and gray while it is off. **Enable audio** and **Enable video** turn each kind on or off, and save as soon as you select them. Audio is on and video is off until you change them. A kind that is off shows no settings, cannot be downloaded by anyone, and its watched playlists are not checked. A download that is already running finishes, and what is still queued waits until the kind is on again. Its library, queue, and settings stay.
 
 ## Audio
 
@@ -81,7 +81,7 @@ Choose a Jellyfin home video library under **Target video library**. **Video lib
 * **Subtitles.** Saves none, those uploaded by the channel, or YouTube's automatic ones when there are none uploaded. **Subtitle languages**, shown once subtitles are on, lists the languages to save.
 * **Sponsored parts.** Keeps them, marks them as chapters, or removes them, using the viewer reports of [SponsorBlock](https://sponsor.ajay.app).
 
-A video whose extras cannot be downloaded is still kept, with a note in [Import](Import.md#videos).
+A video whose subtitles or other extras cannot be downloaded is still kept, with a note in [Import](Import.md#videos).
 
 ### Approved users for video
 
@@ -102,7 +102,7 @@ By default, downloaded files are cached in the Jellyfin data directory. Override
 The plugin downloads [yt-dlp](https://github.com/yt-dlp/yt-dlp) and the [Deno](https://deno.com) JavaScript runtime that yt-dlp needs for YouTube into the plugin folder the first time they are needed, from their official GitHub releases. Both are kept up to date. Every 12 hours, before a download starts, the plugin checks for newer releases and replaces its own copies. Every file is checked against the SHA-256 checksum published with its release before it is made executable, `SHA2-256SUMS` for yt-dlp and `.sha256sum` for Deno. A file that does not match is deleted and never run, and the error says so.
 
 * **yt-dlp path override.** Set an absolute path (for example `/opt/homebrew/bin/yt-dlp`) to use your own yt-dlp instead. The plugin then never downloads or replaces yt-dlp, and **Update yt-dlp** runs that binary's own updater (`yt-dlp -U`). A system yt-dlp is otherwise only used when the plugin's own copy cannot be downloaded. A Deno installed on the system is used when the plugin has no copy of its own, and is never updated by the plugin.
-* **Update yt-dlp.** Updates yt-dlp and the plugin's Deno right away instead of waiting for the next check. It sits above the section's **Save**, and its result shows on the line above **Save**. It waits for running downloads, so cancel them in [Queue](Queue.md#cancel-downloads) to update now.
-* **Update yt-dlp scheduled task.** Does the same on a schedule. It has none until you give it one in **Dashboard > Scheduled Tasks**, under **Maintenance**.
+* **Update yt-dlp.** Updates yt-dlp and the plugin's Deno right away instead of waiting for the next check. It sits above the section's **Save**, and its result shows on the line above **Save**. While downloads are running it says so and does nothing, so let them finish or cancel them in [Queue](Queue.md#cancel-downloads) first.
+* **Update yt-dlp scheduled task.** Does the same on a schedule, once running downloads finish. It has none until you give it one in **Dashboard > Scheduled Tasks**, under **Maintenance**.
 
 Next: [Download](Download.md).
